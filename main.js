@@ -4,10 +4,22 @@ const fs = require('fs');
 
 let mainWindow;
 
+// Chromium's sandbox cannot start inside an AppImage on distros that restrict
+// unprivileged user namespaces (e.g. Ubuntu 24.04+), so the app fails to launch
+// when started from a terminal. The AppImage's .desktop entry already passes
+// --no-sandbox, but direct AppImage launches do not go through it. The
+// APPIMAGE env var is only set by the AppImage runtime, so this never applies
+// to `npm start` or a regular (non-AppImage) Linux build.
+if (process.platform === 'linux' && process.env.APPIMAGE) {
+    app.commandLine.appendSwitch('no-sandbox');
+}
+
 function createWindow() {
+    const iconPath = path.join(__dirname, 'build', 'icon.png');
     mainWindow = new BrowserWindow({
         width: 1200,
         height: 800,
+        icon: fs.existsSync(iconPath) ? iconPath : undefined,
         webPreferences: {
             nodeIntegration: true,
             contextIsolation: false
@@ -64,12 +76,19 @@ ipcMain.handle('show-open-dialog', async () => {
     return result;
 });
 
-ipcMain.handle('show-save-dialog', async () => {
-    const result = await dialog.showSaveDialog(mainWindow, {
+ipcMain.handle('show-save-dialog', async (event, options = {}) => {
+    const opts = {
         filters: [
             { name: 'RXData Files', extensions: ['rxdata'] },
             { name: 'All Files', extensions: ['*'] }
         ]
-    });
+    };
+    if (options && Array.isArray(options.filters) && options.filters.length > 0) {
+        opts.filters = options.filters;
+    }
+    if (options && typeof options.defaultPath === 'string' && options.defaultPath) {
+        opts.defaultPath = options.defaultPath;
+    }
+    const result = await dialog.showSaveDialog(mainWindow, opts);
     return result;
 });

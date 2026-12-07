@@ -8,10 +8,13 @@
         "build": "electron-builder",
         "build-win": "electron-builder --win",
         "build-mac": "electron-builder --mac",
-        "build-linux": "electron-builder --linux",
+        "build-linux": "electron-builder --linux --publish=never",
+        "build-appimage": "electron-builder --linux AppImage --publish=never",
         "dist": "electron-builder --publish=never",
         "pack-win": "electron-packager . \"RXData Editor\" --platform=win32 --arch=x64 --out=dist --overwrite --ignore=\"node_modules/(electron-builder|electron-packager)\" --ignore=\"dist\" --ignore=\"tests\"",
         "test": "node tests/run-tests.js",
+        "test:rxdata": "node tests/test-rxdata-parse.js",
+        "test:export": "node tests/test-export-formats.js",
         "test:save": "node tests/test-save-functionality.js",
         "test:boxes": "node tests/test-box-copy.js",
         "test:real-app": "node tests/test-real-app-behavior.js",
@@ -48,8 +51,11 @@
         "files": [
             "main.js",
             "renderer.js",
+            "rxdata.js",
+            "exportFormats.js",
             "index.html",
             "style.css",
+            "build/icon.png",
             "package.json",
             "node_modules/**/*"
         ],
@@ -74,7 +80,22 @@
             "target": "dmg"
         },
         "linux": {
-            "target": "AppImage"
+            "target": [
+                {
+                    "target": "AppImage",
+                    "arch": [
+                        "x64"
+                    ]
+                }
+            ],
+            "icon": "build/icons",
+            "category": "Utility",
+            "executableName": "rxdata-editor",
+            "artifactName": "RXData-Editor-${version}-x64.AppImage",
+            "desktop": {
+                "StartupWMClass": "rxdata-editor",
+                "MimeType": "application/x-rxdata;"
+            }
         },
         "nsis": {
             "oneClick": false,

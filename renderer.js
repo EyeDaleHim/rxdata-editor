@@ -1,7 +1,8 @@
 const { ipcRenderer } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const { load } = require('@hyrious/marshal');
+const { parseRxdata, serializeRxdata, toDisplayValue, bytesToDisplayString } = require('./rxdata');
+const { serializeExport, ensureExtension, EXPORT_FORMATS } = require('./exportFormats');
 
 class DualPaneRXDataEditor {
     constructor() {
@@ -10,6 +11,7 @@ class DualPaneRXDataEditor {
             filePath: null,
             parsedData: null,
             rawObjects: null, // Store original Ruby objects
+            sections: null, // Byte range of each top-level value in the file
             selectedPath: null,
             selectedValue: null
         };
@@ -18,6 +20,7 @@ class DualPaneRXDataEditor {
             filePath: null,
             parsedData: null,
             rawObjects: null, // Store original Ruby objects
+            sections: null, // Byte range of each top-level value in the file
             selectedPath: null,
             selectedValue: null
         };
@@ -834,7 +837,7 @@ class DualPaneRXDataEditor {
 
         for (const key of pathCopy) {
             if (current && typeof current === 'object') {
-                if (key === '@rb:object' || key === '@rb:attributes') {
+                if (key === '@rb:object' || key === '@rb:attributes' || key === '@rb:class' || key === '@rb:link') {
                     // Skip UI wrapper levels
                     continue;
                 } else if (key.startsWith('@')) {
@@ -1000,6 +1003,10 @@ class DualPaneRXDataEditor {
             this.saveFile('left');
         });
 
+        document.getElementById('exportLeftBtn').addEventListener('click', () => {
+            this.exportFile('left');
+        });
+
         // Right pane controls
         document.getElementById('loadRightBtn').addEventListener('click', () => {
             this.loadFile('right');
@@ -1007,6 +1014,10 @@ class DualPaneRXDataEditor {
 
         document.getElementById('saveRightBtn').addEventListener('click', () => {
             this.saveFile('right');
+        });
+
+        document.getElementById('exportRightBtn').addEventListener('click', () => {
+            this.exportFile('right');
         });
 
         // Copy controls (now just shortcuts for keyboard operations)
@@ -1038,104 +1049,24 @@ class DualPaneRXDataEditor {
     }
 
     convertByteArrayToString(data) {
+        // Display helper: turn raw Marshal string bytes into a JS string
+        // when they decode cleanly (see rxdata.js bytesToDisplayString).
         if (data instanceof Uint8Array) {
-            try {
-                const decoder = new TextDecoder('utf-8', { fatal: false });
-                const str = decoder.decode(data);
-
-                if (str && str.length > 0 && !str.includes('\uFFFD')) {
-                    return str;
-                }
-
-                const simpleStr = String.fromCharCode(...Array.from(data).filter(v => v > 0));
-                if (simpleStr.match(/^[\x20-\x7E\s]*$/)) {
-                    return simpleStr;
-                }
-            } catch (e) {
-                // Fall through to return original data
-            }
+            const decoded = bytesToDisplayString(data);
+            return decoded === null ? data : decoded;
         }
-
-        if (Array.isArray(data) && data.length > 0 && data.every(v => typeof v === 'number' && v >= 0 && v <= 255)) {
-            try {
-                const buffer = new Uint8Array(data);
-                const decoder = new TextDecoder('utf-8', { fatal: false });
-                const str = decoder.decode(buffer);
-
-                if (str && str.length > 0 && !str.includes('\uFFFD')) {
-                    return str;
-                }
-
-                const simpleStr = String.fromCharCode(...data.filter(v => v > 0));
-                if (simpleStr.match(/^[\x20-\x7E\s]*$/)) {
-                    return simpleStr;
-                }
-            } catch (e) {
-                // Fall through to return original array
-            }
+        if (Array.isArray(data) && data.length > 0
+            && data.every(v => typeof v === 'number' && v >= 0 && v <= 255)) {
+            const decoded = bytesToDisplayString(Uint8Array.from(data));
+            return decoded === null ? data : decoded;
         }
         return data;
     }
 
-    processRubyObject(obj, isRoot = false) {
-        if (!obj || typeof obj !== 'object') {
-            return this.convertByteArrayToString(obj);
-        }
-
-        if (obj instanceof Uint8Array) {
-            return this.convertByteArrayToString(obj);
-        }
-
-        if (Array.isArray(obj)) {
-            return obj.map(item => this.processRubyObject(item, false));
-        }
-
-        const symbolKeys = Object.getOwnPropertySymbols(obj);
-        const regularKeys = Object.keys(obj);
-
-        const rubyInstanceVars = symbolKeys.filter(sym => {
-            const symStr = sym.toString();
-            return symStr.includes('@') && !symStr.includes('class');
-        });
-
-        if (rubyInstanceVars.length > 0) {
-            const rbObject = {
-                '@rb:object': {
-                    '@rb:attributes': {}
-                }
-            };
-
-            const classSymbol = symbolKeys.find(sym => sym.toString().includes('class'));
-            if (classSymbol) {
-                rbObject['@rb:object']['@rb:klass'] = obj[classSymbol];
-            }
-
-            rubyInstanceVars.forEach(sym => {
-                const key = sym.toString().replace('Symbol(', '').replace(')', '');
-                rbObject['@rb:object']['@rb:attributes'][key] = this.processRubyObject(obj[sym], false);
-            });
-
-            regularKeys.forEach(key => {
-                if (key !== 'class') {
-                    rbObject['@rb:object']['@rb:attributes'][key] = this.processRubyObject(obj[key], false);
-                }
-            });
-
-            return rbObject;
-        } else {
-            const processed = {};
-
-            regularKeys.forEach(key => {
-                processed[key] = this.processRubyObject(obj[key], false);
-            });
-
-            symbolKeys.forEach(sym => {
-                const key = sym.toString();
-                processed[key] = this.processRubyObject(obj[sym], false);
-            });
-
-            return processed;
-        }
+    processRubyObject(obj) {
+        // Display conversion lives in rxdata.js (handles RubyObject class
+        // names, Uint8Array strings, shared/cyclic references).
+        return toDisplayValue(obj);
     }
 
     async loadDefaultFiles() {
@@ -1176,165 +1107,41 @@ class DualPaneRXDataEditor {
                 }
 
                 try {
-                    console.log(`Parsing ${pane} pane: Pokemon save file with multiple Ruby Marshal objects...`);
+                    console.log(`Parsing ${pane} pane: reading Ruby Marshal stream(s)...`);
 
-                    const data = result.data;
-                    const marshalHeaders = [];
-
-                    for (let i = 0; i < data.length - 1; i++) {
-                        if (data[i] === 4 && data[i + 1] === 8) {
-                            marshalHeaders.push(i);
-                        }
-                    }
-
-                    console.log(`${pane} pane: Found ${marshalHeaders.length} Ruby Marshal objects`);
+                    // A .rxdata file is one or more back-to-back Marshal
+                    // dumps with no separators (see rxdata.js). parseRxdata
+                    // parses them sequentially - scanning the raw bytes for
+                    // 0x04 0x08 headers instead corrupts sections whenever
+                    // that byte pair occurs inside string/integer data, and
+                    // non-object top-level values must be kept too.
+                    const parsed = parseRxdata(result.data);
+                    paneData.rawObjects = parsed.values; // raw values, for saving
+                    paneData.sections = parsed.sections; // byte range of each value
 
                     const parsedObjects = {};
-                    const rawObjects = {}; // Store original Ruby objects
-
-                    // CRITICAL FIX: Handle Game old.rxdata with correct boundaries
-                    // Game old.rxdata has embedded Marshal headers that cause incorrect parsing
-                    // We need to use pre-calculated correct boundaries for this specific file
-
-                    const isGameOld = paneData.filePath && paneData.filePath.includes('Game old');
-
-                    console.log(`${pane} pane: File path = "${paneData.filePath}"`);
-                    console.log(`${pane} pane: isGameOld = ${isGameOld}`);
-                    console.log(`${pane} pane: File path includes 'Game old': ${paneData.filePath && paneData.filePath.includes('Game old')}`);
-
-                    if (isGameOld) {
-                        console.log(`${pane} pane: Detected Game old.rxdata - using corrected boundaries`);
-
-                        // Correct boundaries for Game old.rxdata (matches website structure)
-                        // Objects 1 and 4 are skipped as they don't exist on the website
-                        const gameOldBoundaries = {
-                            0: { start: 0, size: 40239 },        // Object 0: Player
-                            // 1: skipped - doesn't exist on website
-                            2: { start: 40246, size: 758 },      // Object 2: System
-                            3: { start: 41004, size: 649 },      // Object 3: Options
-                            // 4: skipped - doesn't exist on website
-                            5: { start: 41657, size: 446 },      // Object 5: Data
-                            6: { start: 42103, size: 51395 },    // Object 6: Data
-                            7: { start: 93498, size: 12173 },    // Object 7: Data
-                            8: { start: 105671, size: 15925 },   // Object 8: Screen
-                            9: { start: 121596, size: 72168 },   // Object 9: Maps
-                            10: { start: 193764, size: 841 },    // Object 10: Player movement
-                            11: { start: 194605, size: 5409 },   // Object 11: Metadata
-                            12: { start: 200014, size: 109 },    // Object 12: Events
-                            13: { start: 200123, size: 19700 },  // Object 13: Bag
-                            14: { start: 219823, size: 20955 }   // Object 14: Boxes
-                        };
-
-                        Object.keys(gameOldBoundaries).forEach(indexStr => {
-                            const i = parseInt(indexStr);
-                            const boundary = gameOldBoundaries[i];
-                            const section = data.slice(boundary.start, boundary.start + boundary.size);
-
-                            try {
-                                const rawParsed = load(section);
-                                rawObjects[i] = rawParsed;
-
-                                if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
-                                    const symbols = Object.getOwnPropertySymbols(rawParsed);
-                                    const rubyVars = symbols.filter(sym => sym.toString().includes('@'));
-
-                                    if (rubyVars.length > 0) {
-                                        const processed = this.processRubyObject(rawParsed, false);
-                                        parsedObjects[i] = processed;
-                                        console.log(`${pane} pane object ${i}: ${rubyVars.length} Ruby variables`);
-
-                                        // Log important objects
-                                        const nameSymbol = symbols.find(sym => sym.toString() === 'Symbol(@name)');
-                                        if (nameSymbol) {
-                                            const nameValue = this.convertByteArrayToString(rawParsed[nameSymbol]);
-                                            console.log(`${pane} pane object ${i}: Player with @name = "${nameValue}"`);
-                                        }
-
-                                        const boxesSymbol = symbols.find(sym => sym.toString() === 'Symbol(@boxes)');
-                                        if (boxesSymbol && Array.isArray(rawParsed[boxesSymbol])) {
-                                            console.log(`${pane} pane object ${i}: Boxes with ${rawParsed[boxesSymbol].length} boxes`);
-                                        }
-                                    }
-                                } else if (Array.isArray(rawParsed)) {
-                                    parsedObjects[i] = rawParsed;
-                                    console.log(`${pane} pane object ${i}: Array with ${rawParsed.length} items`);
-                                } else {
-                                    parsedObjects[i] = rawParsed;
-                                    console.log(`${pane} pane object ${i}: ${typeof rawParsed} value`);
-                                }
-                            } catch (parseError) {
-                                console.log(`${pane} pane: Failed to parse Game old object ${i}: ${parseError.message}`);
-                            }
-                        });
-
-                    } else {
-                        // Standard parsing for other files (Game new.rxdata, etc.)
-                        for (let i = 0; i < marshalHeaders.length; i++) {
-                            const start = marshalHeaders[i];
-                            let end = i + 1 < marshalHeaders.length ? marshalHeaders[i + 1] : data.length;
-                            let section = data.slice(start, end);
-
-                            try {
-                                const rawParsed = load(section);
-                                rawObjects[i] = rawParsed; // Store original
-
-                                if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
-                                    const symbols = Object.getOwnPropertySymbols(rawParsed);
-                                    const rubyVars = symbols.filter(sym => sym.toString().includes('@'));
-
-                                    if (rubyVars.length > 0) {
-                                        const processed = this.processRubyObject(rawParsed, false);
-                                        parsedObjects[i] = processed;
-                                        console.log(`${pane} pane object ${i}: ${rubyVars.length} Ruby variables`);
-                                    }
-                                }
-                            } catch (parseError) {
-                                console.log(`${pane} pane: Failed to parse section ${i} (${section.length} bytes): ${parseError.message}`);
-
-                                // Try alternative parsing for failed objects
-                                if (parseError.message.includes('marshal data too short') || parseError.message.includes('data too short')) {
-                                    console.log(`${pane} pane: Attempting alternative parsing for object ${i}...`);
-
-                                    const alternativeResult = this.tryAlternativeParsing(data, start, i, marshalHeaders);
-                                    if (alternativeResult.success) {
-                                        rawObjects[i] = alternativeResult.parsed;
-
-                                        if (alternativeResult.parsed && typeof alternativeResult.parsed === 'object' && !Array.isArray(alternativeResult.parsed)) {
-                                            const symbols = Object.getOwnPropertySymbols(alternativeResult.parsed);
-                                            const rubyVars = symbols.filter(sym => sym.toString().includes('@'));
-
-                                            if (rubyVars.length > 0) {
-                                                const processed = this.processRubyObject(alternativeResult.parsed, false);
-                                                parsedObjects[i] = processed;
-                                                console.log(`${pane} pane object ${i}: ✅ Alternative parsing succeeded - ${rubyVars.length} Ruby variables`);
-
-                                                // Log if this is a player object
-                                                const nameSymbol = symbols.find(sym => sym.toString() === 'Symbol(@name)');
-                                                if (nameSymbol) {
-                                                    const nameValue = this.convertByteArrayToString(alternativeResult.parsed[nameSymbol]);
-                                                    console.log(`${pane} pane object ${i}: Player object with @name = "${nameValue}"`);
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        console.log(`${pane} pane: Alternative parsing also failed for object ${i}`);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
+                    parsed.values.forEach((value, i) => {
+                        parsedObjects[i] = this.processRubyObject(value);
+                    });
                     paneData.parsedData = parsedObjects;
-                    paneData.rawObjects = rawObjects; // Store raw objects
-                    console.log(`${pane} pane processed objects:`, Object.keys(parsedObjects));
 
-                    // CRITICAL FIX: Clear modification tracking when loading a new file
-                    // This ensures that the selective serialization starts fresh
+                    console.log(`${pane} pane: parsed ${parsed.values.length} top-level Marshal value(s)`);
+                    parsed.values.forEach((value, i) => {
+                        let kind;
+                        if (Array.isArray(value)) kind = `Array(${value.length})`;
+                        else if (value && typeof value === 'object') {
+                            kind = value.class ? `<${Symbol.keyFor(value.class) || value.class}>` : 'Object';
+                        } else kind = String(value);
+                        console.log(`${pane} pane object ${i}: ${kind}`);
+                    });
+
+                    // Clear modification tracking when loading a new file
                     this.modifiedObjects[pane].clear();
                     console.log(`Cleared modification tracking for ${pane} pane`);
 
                     this.displayData(pane);
                     document.getElementById(`save${pane.charAt(0).toUpperCase() + pane.slice(1)}Btn`).disabled = false;
+                    document.getElementById(`export${pane.charAt(0).toUpperCase() + pane.slice(1)}Btn`).disabled = false;
                     document.getElementById(`${pane}FileName`).textContent = path.basename(filePath);
 
                     this.updateCopyButtons();
@@ -1482,7 +1289,8 @@ class DualPaneRXDataEditor {
             }
 
             if (value['@rb:object'] || value['@rb:attributes']) {
-                return key;
+                const klass = value['@rb:object'] && value['@rb:object']['@rb:class'];
+                return klass ? `${key} (${klass})` : key;
             }
 
             const totalKeys = Object.keys(value).length + Object.getOwnPropertySymbols(value).length;
@@ -2219,15 +2027,8 @@ class DualPaneRXDataEditor {
 
         // Handle Uint8Array (like character names) - convert to string for editing
         if (value instanceof Uint8Array) {
-            try {
-                const str = String.fromCharCode(...Array.from(value));
-                // Only return as string if it contains printable characters
-                if (str.match(/^[\x20-\x7E]*$/)) {
-                    return str;
-                }
-            } catch (e) {
-                // Fall through to default handling
-            }
+            const decoded = bytesToDisplayString(value);
+            if (decoded !== null) return decoded;
         }
 
         // Handle regular arrays that might be byte arrays
@@ -2357,6 +2158,9 @@ class DualPaneRXDataEditor {
     updateValueInRawObjects(paneData, key, newValue) {
         console.log('Updating raw objects...');
 
+        // Display-only metadata (@rb:class, @rb:link) has no raw counterpart.
+        if (typeof key === 'string' && key.startsWith('@rb:')) return;
+
         if (!paneData.selectedPath || paneData.selectedPath.length === 0) {
             throw new Error('No selected path for raw object update');
         }
@@ -2387,10 +2191,10 @@ class DualPaneRXDataEditor {
 
                     // If the original was a Uint8Array or byte array, convert string back to Uint8Array
                     if (originalValue instanceof Uint8Array && typeof newValue === 'string') {
-                        finalValue = new Uint8Array(Array.from(newValue).map(char => char.charCodeAt(0)));
+                        finalValue = new TextEncoder().encode(newValue);
                         console.log(`Converting string "${newValue}" back to Uint8Array: [${Array.from(finalValue).join(', ')}]`);
                     } else if (Array.isArray(originalValue) && originalValue.every(v => typeof v === 'number' && v >= 0 && v <= 255) && typeof newValue === 'string') {
-                        finalValue = Array.from(newValue).map(char => char.charCodeAt(0));
+                        finalValue = Array.from(new TextEncoder().encode(newValue));
                         console.log(`Converting string "${newValue}" back to byte array: [${finalValue.join(', ')}]`);
                     }
 
@@ -2410,10 +2214,10 @@ class DualPaneRXDataEditor {
 
                     // If the original was a Uint8Array or byte array, convert string back to Uint8Array
                     if (originalValue instanceof Uint8Array && typeof newValue === 'string') {
-                        finalValue = new Uint8Array(Array.from(newValue).map(char => char.charCodeAt(0)));
+                        finalValue = new TextEncoder().encode(newValue);
                         console.log(`Converting string "${newValue}" back to Uint8Array: [${Array.from(finalValue).join(', ')}]`);
                     } else if (Array.isArray(originalValue) && originalValue.every(v => typeof v === 'number' && v >= 0 && v <= 255) && typeof newValue === 'string') {
-                        finalValue = Array.from(newValue).map(char => char.charCodeAt(0));
+                        finalValue = Array.from(new TextEncoder().encode(newValue));
                         console.log(`Converting string "${newValue}" back to byte array: [${finalValue.join(', ')}]`);
                     }
 
@@ -2508,97 +2312,6 @@ class DualPaneRXDataEditor {
         alert('Paste completed. The data has been updated in the raw objects for saving. Restart the app to see the changes in the UI.');
     }
 
-    rebuildParsedDataFromRawObjects(paneData) {
-        console.log('Rebuilding parsedData from rawObjects (safe method)...');
-
-        if (!paneData.rawObjects) {
-            console.log('No raw objects available');
-            return;
-        }
-
-        const parsedObjects = {};
-
-        // Safely process each raw object without deep recursion
-        Object.keys(paneData.rawObjects).forEach(indexStr => {
-            const index = parseInt(indexStr);
-            const rawObject = paneData.rawObjects[index];
-
-            try {
-                if (rawObject && typeof rawObject === 'object' && !Array.isArray(rawObject)) {
-                    const symbols = Object.getOwnPropertySymbols(rawObject);
-                    const rubyVars = symbols.filter(sym => sym.toString().includes('@'));
-
-                    if (rubyVars.length > 0) {
-                        // CRITICAL: Use a safe, non-recursive processing method
-                        const processed = this.safeProcessRubyObject(rawObject);
-                        parsedObjects[index] = processed;
-                        console.log(`Safely rebuilt object ${index} from raw data`);
-                    }
-                } else if (Array.isArray(rawObject)) {
-                    parsedObjects[index] = rawObject;
-                    console.log(`Rebuilt array object ${index} from raw data`);
-                } else {
-                    parsedObjects[index] = rawObject;
-                    console.log(`Rebuilt primitive object ${index} from raw data`);
-                }
-            } catch (error) {
-                console.log(`Failed to rebuild object ${index}: ${error.message}`);
-                // Keep the original raw object if processing fails
-                parsedObjects[index] = rawObject;
-            }
-        });
-
-        paneData.parsedData = parsedObjects;
-        console.log('ParsedData safely rebuilt from raw objects');
-    }
-
-    safeProcessRubyObject(obj) {
-        // CRITICAL: Safe processing that doesn't recurse deeply
-        // Just create the @rb:object wrapper without processing nested objects
-
-        if (!obj || typeof obj !== 'object') {
-            return obj;
-        }
-
-        const symbolKeys = Object.getOwnPropertySymbols(obj);
-        const regularKeys = Object.keys(obj);
-
-        const rubyInstanceVars = symbolKeys.filter(sym => {
-            const symStr = sym.toString();
-            return symStr.includes('@') && !symStr.includes('class');
-        });
-
-        if (rubyInstanceVars.length > 0) {
-            const rbObject = {
-                '@rb:object': {
-                    '@rb:attributes': {}
-                }
-            };
-
-            const classSymbol = symbolKeys.find(sym => sym.toString().includes('class'));
-            if (classSymbol) {
-                rbObject['@rb:object']['@rb:klass'] = obj[classSymbol];
-            }
-
-            // CRITICAL: Don't recursively process nested objects - use direct assignment
-            rubyInstanceVars.forEach(sym => {
-                const key = sym.toString().replace('Symbol(', '').replace(')', '');
-                rbObject['@rb:object']['@rb:attributes'][key] = obj[sym]; // Direct assignment!
-            });
-
-            regularKeys.forEach(key => {
-                if (key !== 'class') {
-                    rbObject['@rb:object']['@rb:attributes'][key] = obj[key]; // Direct assignment!
-                }
-            });
-
-            return rbObject;
-        } else {
-            // No Ruby symbols - return as-is
-            return obj;
-        }
-    }
-
     updateParsedData(paneData, targetPath, data) {
         // Navigate to the parent of the target path in parsedData
         let current = paneData.parsedData;
@@ -2684,7 +2397,7 @@ class DualPaneRXDataEditor {
                 if (key === '@rb:object') {
                     // Skip this level - it's our UI wrapper
                     continue;
-                } else if (key === '@rb:attributes') {
+                } else if (key === '@rb:attributes' || key === '@rb:class' || key === '@rb:link') {
                     // Skip this level - it's our UI wrapper
                     continue;
                 } else if (key.startsWith('@')) {
@@ -2710,7 +2423,7 @@ class DualPaneRXDataEditor {
 
         // Update the target in the raw object
         if (current && typeof current === 'object') {
-            if (targetKey === '@rb:object' || targetKey === '@rb:attributes') {
+            if (targetKey === '@rb:object' || targetKey === '@rb:attributes' || targetKey === '@rb:class' || targetKey === '@rb:link') {
                 throw new Error('Cannot replace @rb:object or @rb:attributes structure');
             } else if (targetKey.startsWith('@')) {
                 // Ruby instance variable - find and update the symbol
@@ -2742,209 +2455,52 @@ class DualPaneRXDataEditor {
         }
     }
 
-    async serializeParsedDataToRubyMarshal(paneData) {
-        console.log('=== SERIALIZATION DEBUG ===');
-        console.log('Original data length:', paneData.data.length);
-        console.log('Parsed data objects:', Object.keys(paneData.parsedData));
-
-        // We need to reconstruct the original Ruby Marshal format
-        // This is complex because we need to reverse our parsing process
-
-        // For now, let's try a simpler approach: 
-        // We'll modify the original data structure and re-serialize each object
-        const { dump } = require('@hyrious/marshal');
-
-        try {
-            // Find the original Ruby Marshal object boundaries
-            const data = paneData.data;
-            const marshalHeaders = [];
-
-            for (let i = 0; i < data.length - 1; i++) {
-                if (data[i] === 4 && data[i + 1] === 8) {
-                    marshalHeaders.push(i);
-                }
-            }
-
-            console.log('Found marshal headers at positions:', marshalHeaders);
-
-            // Reconstruct each section
-            const newSections = [];
-
-            for (let i = 0; i < marshalHeaders.length; i++) {
-                const objectIndex = i;
-
-                if (paneData.parsedData[objectIndex]) {
-                    console.log(`Processing object ${objectIndex}...`);
-
-                    // Convert our processed data back to Ruby object format
-                    const rubyObject = this.convertToRubyObject(paneData.parsedData[objectIndex]);
-                    console.log('Converted to Ruby object:', rubyObject);
-
-                    // Serialize back to binary
-                    const serialized = dump(rubyObject);
-                    newSections.push(serialized);
-                    console.log(`Object ${objectIndex} serialized to ${serialized.length} bytes`);
-                } else {
-                    // Use original section if not modified
-                    const start = marshalHeaders[i];
-                    const end = i + 1 < marshalHeaders.length ? marshalHeaders[i + 1] : data.length;
-                    const originalSection = data.slice(start, end);
-                    newSections.push(originalSection);
-                    console.log(`Object ${objectIndex} using original ${originalSection.length} bytes`);
-                }
-            }
-
-            // Combine all sections
-            const totalLength = newSections.reduce((sum, section) => sum + section.length, 0);
-            const result = new Uint8Array(totalLength);
-            let offset = 0;
-
-            for (const section of newSections) {
-                result.set(section, offset);
-                offset += section.length;
-            }
-
-            console.log('Final serialized data length:', result.length);
-            return result;
-
-        } catch (error) {
-            console.error('Serialization error:', error);
-            throw new Error(`Failed to serialize data: ${error.message}`);
-        }
-    }
-
-    tryAlternativeParsing(data, startPos, objectIndex, marshalHeaders) {
-        // Try alternative parsing strategies for objects that fail with "marshal data too short"
-        // This handles cases where Marshal headers are embedded within objects
-
-        console.log(`Trying alternative parsing for object ${objectIndex} starting at position ${startPos}`);
-
-        // Strategy 1: Try parsing with extended boundaries
-        const testSizes = [
-            50000,  // Based on our test results
-            45000,
-            40000,
-            35000,
-            60000,
-            70000,
-        ];
-
-        for (const size of testSizes) {
-            if (startPos + size > data.length) continue;
-
-            try {
-                const testSection = data.slice(startPos, startPos + size);
-                const parsed = load(testSection);
-
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                    const symbols = Object.getOwnPropertySymbols(parsed);
-                    const rubyVars = symbols.filter(sym => sym.toString().includes('@'));
-
-                    if (rubyVars.length > 0) {
-                        // Verify this looks like a valid object
-                        const nameSymbol = symbols.find(sym => sym.toString() === 'Symbol(@name)');
-                        const badgesSymbol = symbols.find(sym => sym.toString() === 'Symbol(@badges)');
-                        const partySymbol = symbols.find(sym => sym.toString() === 'Symbol(@party)');
-
-                        // For object 0, we expect player data
-                        if (objectIndex === 0 && (nameSymbol || badgesSymbol || partySymbol)) {
-                            console.log(`Alternative parsing succeeded with ${size} bytes for object ${objectIndex}`);
-                            return { success: true, parsed: parsed, actualSize: size };
-                        }
-
-                        // For other objects, just check if it has Ruby variables
-                        if (objectIndex !== 0 && rubyVars.length >= 3) {
-                            console.log(`Alternative parsing succeeded with ${size} bytes for object ${objectIndex}`);
-                            return { success: true, parsed: parsed, actualSize: size };
-                        }
-                    }
-                }
-            } catch (error) {
-                // Continue trying other sizes
-            }
-        }
-
-        // Strategy 2: Try parsing to the end of the file
-        try {
-            const remainingData = data.slice(startPos);
-            const parsed = load(remainingData);
-
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                const symbols = Object.getOwnPropertySymbols(parsed);
-                const rubyVars = symbols.filter(sym => sym.toString().includes('@'));
-
-                if (rubyVars.length > 0) {
-                    console.log(`Alternative parsing succeeded with remaining data (${remainingData.length} bytes) for object ${objectIndex}`);
-                    return { success: true, parsed: parsed, actualSize: remainingData.length };
-                }
-            }
-        } catch (error) {
-            // This strategy also failed
-        }
-
-        return { success: false };
-    }
-
-    convertToRubyObject(processedData) {
-        // This method converts our processed @rb:object structure back to Ruby Marshal format
-        if (!processedData || typeof processedData !== 'object') {
-            return processedData;
-        }
-
-        if (Array.isArray(processedData)) {
-            return processedData.map(item => this.convertToRubyObject(item));
-        }
-
-        // Check if this is our processed Ruby object structure
-        if (processedData['@rb:object'] && processedData['@rb:object']['@rb:attributes']) {
-            const rubyObj = {};
-            const attributes = processedData['@rb:object']['@rb:attributes'];
-
-            console.log('Converting Ruby object with attributes:', Object.keys(attributes));
-
-            // Convert attributes back to their original format
-            Object.keys(attributes).forEach(key => {
-                const value = this.convertToRubyObject(attributes[key]);
-
-                if (key.startsWith('@')) {
-                    // This was originally a Ruby instance variable (symbol)
-                    // We need to recreate the symbol as it was in the original data
-                    const symbolKey = Symbol(key);
-                    rubyObj[symbolKey] = value;
-                    console.log(`Converted ${key} back to symbol`);
-                } else {
-                    // Regular property
-                    rubyObj[key] = value;
-                }
-            });
-
-            // Add class information if present
-            if (processedData['@rb:object']['@rb:klass']) {
-                const classSymbol = Symbol('class');
-                rubyObj[classSymbol] = processedData['@rb:object']['@rb:klass'];
-                console.log('Added class information:', processedData['@rb:object']['@rb:klass']);
-            }
-
-            return rubyObj;
-        } else {
-            // Regular object, convert recursively
-            const result = {};
-            Object.keys(processedData).forEach(key => {
-                result[key] = this.convertToRubyObject(processedData[key]);
-            });
-
-            // Also handle symbol properties if they exist
-            Object.getOwnPropertySymbols(processedData).forEach(sym => {
-                result[sym] = this.convertToRubyObject(processedData[sym]);
-            });
-
-            return result;
-        }
-    }
-
     cancelPaste() {
         document.getElementById('warningModal').style.display = 'none';
         this.pendingPaste = null;
+    }
+
+    async exportFile(pane) {
+        const paneData = this[pane + 'Pane'];
+        const values = paneData.rawObjects
+            || (paneData.parsedData ? Object.values(paneData.parsedData) : null);
+        if (!values || (Array.isArray(values) && values.length === 0)) {
+            alert(`No data to export in ${pane} pane - load a .rxdata file first`);
+            return;
+        }
+
+        const formatSelect = document.getElementById(`${pane}ExportFormat`);
+        const format = formatSelect ? formatSelect.value : 'json';
+        const info = EXPORT_FORMATS[format] || EXPORT_FORMATS.json;
+        const baseName = paneData.filePath
+            ? path.basename(paneData.filePath).replace(/\.[^.]*$/, '')
+            : `${pane}-data`;
+
+        try {
+            const result = await ipcRenderer.invoke('show-save-dialog', {
+                filters: [
+                    { name: info.filterName, extensions: [info.extension] },
+                    { name: 'All Files', extensions: ['*'] }
+                ],
+                defaultPath: `${baseName}.${info.extension}`
+            });
+            if (result.canceled || !result.filePath) return;
+
+            const filePath = ensureExtension(result.filePath, format);
+            const text = serializeExport(values, format, {
+                fileName: paneData.filePath ? path.basename(paneData.filePath) : undefined,
+                exportedAt: new Date().toISOString()
+            });
+            const saveResult = await ipcRenderer.invoke('save-file', filePath, text);
+            if (saveResult.success) {
+                this.showClipboardStatus(`Exported ${info.filterName} to ${path.basename(filePath)}`);
+            } else {
+                alert(`Export failed: ${saveResult.error}`);
+            }
+        } catch (error) {
+            console.error('Export error:', error);
+            alert(`Export failed: ${error.message}`);
+        }
     }
 
     async saveFile(pane) {
@@ -2967,6 +2523,13 @@ class DualPaneRXDataEditor {
                     alert(`${pane.charAt(0).toUpperCase() + pane.slice(1)} pane file saved successfully!\n\nAll copy/paste modifications have been saved to the file.`);
                     paneData.filePath = result.filePath;
                     paneData.data = updatedData; // Update the raw data reference
+                    // Section offsets shift when a modified section changes
+                    // size; recompute them for the next save.
+                    try {
+                        paneData.sections = parseRxdata(updatedData).sections;
+                    } catch (e) {
+                        paneData.sections = null;
+                    }
                     document.getElementById(`${pane}FileName`).textContent = path.basename(result.filePath);
 
                     // Remove modification indicator
@@ -2986,72 +2549,22 @@ class DualPaneRXDataEditor {
     }
 
     async reconstructFileWithModifications(paneData) {
-        const { dump } = require('@hyrious/marshal');
-
         console.log('Reconstructing file with modifications...');
 
-        // Find marshal headers
-        const data = paneData.data;
-        const marshalHeaders = [];
-
-        for (let i = 0; i < data.length - 1; i++) {
-            if (data[i] === 4 && data[i + 1] === 8) {
-                marshalHeaders.push(i);
+        // Sections/modified tracking come from load time (see rxdata.js):
+        // unmodified sections keep their exact original bytes, modified
+        // ones are re-dumped from the raw parsed values.
+        const modifiedIndices = new Set();
+        if (paneData.rawObjects) {
+            for (let i = 0; i < paneData.rawObjects.length; i++) {
+                if (this.wasObjectModified(paneData, i)) modifiedIndices.add(i);
             }
         }
+        console.log('Modified section indices:', [...modifiedIndices]);
 
-        console.log('Found marshal headers:', marshalHeaders.length);
-
-        // Parse and reconstruct each section
-        const newSections = [];
-
-        for (let i = 0; i < marshalHeaders.length; i++) {
-            const start = marshalHeaders[i];
-            const end = i + 1 < marshalHeaders.length ? marshalHeaders[i + 1] : data.length;
-            const section = data.slice(start, end);
-
-            // CRITICAL FIX: Only re-serialize objects that were actually modified
-            // For unmodified objects, use the original binary data to preserve Ruby Marshal format
-
-            if (this.wasObjectModified(paneData, i)) {
-                console.log(`Object ${i} was modified - re-serializing`);
-
-                if (paneData.rawObjects && paneData.rawObjects[i]) {
-                    try {
-                        const serialized = dump(paneData.rawObjects[i]);
-                        newSections.push(serialized);
-                        console.log(`Object ${i}: re-serialized to ${serialized.length} bytes (was ${section.length})`);
-                    } catch (error) {
-                        console.error(`Failed to serialize object ${i}: ${error.message}`);
-                        // Fallback to original section if serialization fails
-                        newSections.push(section);
-                        console.log(`Object ${i}: using original ${section.length} bytes (serialization failed)`);
-                    }
-                } else {
-                    // No raw object available, use original
-                    newSections.push(section);
-                    console.log(`Object ${i}: using original ${section.length} bytes (no raw object)`);
-                }
-            } else {
-                // Object was not modified - use original binary data
-                newSections.push(section);
-                console.log(`Object ${i}: using original ${section.length} bytes (unmodified)`);
-            }
-        }
-
-        // Combine all sections
-        const totalLength = newSections.reduce((sum, section) => sum + section.length, 0);
-        const result = new Uint8Array(totalLength);
-        let offset = 0;
-
-        for (const section of newSections) {
-            result.set(section, offset);
-            offset += section.length;
-        }
-
+        const result = serializeRxdata(paneData.data, paneData.sections, paneData.rawObjects || [], modifiedIndices);
         console.log('Final file size:', result.length);
-        console.log('Size difference:', result.length - data.length);
-
+        console.log('Size difference:', result.length - paneData.data.length);
         return result;
     }
 
@@ -3082,59 +2595,7 @@ class DualPaneRXDataEditor {
         return false;
     }
 
-    convertParsedToRubyObject(processedData) {
-        // Convert our processed @rb:object structure back to Ruby Marshal format
-        if (!processedData || typeof processedData !== 'object') {
-            return processedData;
-        }
 
-        if (Array.isArray(processedData)) {
-            return processedData.map(item => this.convertParsedToRubyObject(item));
-        }
-
-        // Check if this is our processed Ruby object structure
-        if (processedData['@rb:object'] && processedData['@rb:object']['@rb:attributes']) {
-            const rubyObj = {};
-            const attributes = processedData['@rb:object']['@rb:attributes'];
-
-            console.log('Converting Ruby object with attributes:', Object.keys(attributes));
-
-            // Convert attributes back to their original format
-            Object.keys(attributes).forEach(key => {
-                const value = this.convertParsedToRubyObject(attributes[key]);
-
-                if (key.startsWith('@')) {
-                    // This was originally a Ruby instance variable (symbol)
-                    const symbolKey = Symbol(key);
-                    rubyObj[symbolKey] = value;
-                } else {
-                    // Regular property
-                    rubyObj[key] = value;
-                }
-            });
-
-            // Add class information if present
-            if (processedData['@rb:object']['@rb:klass']) {
-                const classSymbol = Symbol('class');
-                rubyObj[classSymbol] = processedData['@rb:object']['@rb:klass'];
-            }
-
-            return rubyObj;
-        } else {
-            // Regular object, convert recursively
-            const result = {};
-            Object.keys(processedData).forEach(key => {
-                result[key] = this.convertParsedToRubyObject(processedData[key]);
-            });
-
-            // Also handle symbol properties if they exist
-            Object.getOwnPropertySymbols(processedData).forEach(sym => {
-                result[sym] = this.convertParsedToRubyObject(processedData[sym]);
-            });
-
-            return result;
-        }
-    }
 }
 
 document.addEventListener('DOMContentLoaded', () => {

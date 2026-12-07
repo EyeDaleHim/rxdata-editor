@@ -4,6 +4,8 @@ This directory contains automated tests for the RXData Editor application.
 
 ## Test Structure
 
+- `test-rxdata-parse.js` - Tests the Marshal parser in `rxdata.js` (multi-dump files, embedded `\x04\x08` bytes, display conversion, selective serialization). Self-contained: builds its fixtures in memory, no sample files needed (`npm run test:rxdata`)
+- `test-export-formats.js` - Tests human-readable export serializers (JSON/YAML/XML/text/CSV) in `exportFormats.js` (`npm run test:export`)
 - `test-save-functionality.js` - Tests the core save/load functionality with modifications
 - `run-tests.js` - Main test runner that executes all test suites
 - `README.md` - This file

@@ -6,7 +6,13 @@ yarn-error.log*
 
 # Build outputs
 dist/
-build/
+build/*
+# ...except the committed app icon sources used by electron-builder
+!build/icon.png
+!build/icon.ico
+!build/icon.icns
+!build/icons/
+!build/icons/*.png
 out/
 
 # OS generated files

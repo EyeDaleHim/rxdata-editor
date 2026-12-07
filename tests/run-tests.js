@@ -5,6 +5,8 @@
  * Runs all test suites and reports results
  */
 
+const RxdataParseTests = require('./test-rxdata-parse');
+const ExportFormatsTests = require('./test-export-formats');
 const SaveFunctionalityTests = require('./test-save-functionality');
 const BoxCopyTests = require('./test-box-copy');
 const RealAppBehaviorTest = require('./test-real-app-behavior');
@@ -13,6 +15,8 @@ async function runAllTests() {
     console.log('🧪 RXData Editor Test Suite Runner\n');
 
     const testSuites = [
+        { name: 'RXData Marshal Parsing', class: RxdataParseTests },
+        { name: 'Export Formats', class: ExportFormatsTests },
         { name: 'Save Functionality', class: SaveFunctionalityTests },
         { name: 'Box Copy Functionality', class: BoxCopyTests },
         { name: 'Real App Behavior', class: RealAppBehaviorTest, method: 'runTest' }

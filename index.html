@@ -16,12 +16,28 @@
                     <span class="pane-label">Left Pane:</span>
                     <button id="loadLeftBtn">Load Left File</button>
                     <button id="saveLeftBtn" disabled>Save Left</button>
+                    <select id="leftExportFormat" title="Export format">
+                        <option value="json">JSON</option>
+                        <option value="yaml">YAML</option>
+                        <option value="xml">XML</option>
+                        <option value="txt">Text</option>
+                        <option value="csv">CSV</option>
+                    </select>
+                    <button id="exportLeftBtn" disabled>Export</button>
                     <span id="leftFileName">No file loaded</span>
                 </div>
                 <div class="pane-controls">
                     <span class="pane-label">Right Pane:</span>
                     <button id="loadRightBtn">Load Right File</button>
                     <button id="saveRightBtn" disabled>Save Right</button>
+                    <select id="rightExportFormat" title="Export format">
+                        <option value="json">JSON</option>
+                        <option value="yaml">YAML</option>
+                        <option value="xml">XML</option>
+                        <option value="txt">Text</option>
+                        <option value="csv">CSV</option>
+                    </select>
+                    <button id="exportRightBtn" disabled>Export</button>
                     <span id="rightFileName">No file loaded</span>
                 </div>
             </div>
